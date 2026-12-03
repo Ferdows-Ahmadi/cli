@@ -192,16 +192,15 @@ function Install-Proofline {
 
         # Serialize publication (including optional PATH changes) per user.
         # The lock does not cover the network, and leaves no lock file behind.
-        $mutexName = 'Proofline-WindowsInstaller'
         if ($windows) {
             $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-            try { $mutexName = "Global\$mutexName-$($identity.User.Value)" }
+            try { $mutexName = "Global\Proofline-WindowsInstaller-$($identity.User.Value)" }
             finally { $identity.Dispose() }
+            $mutex = New-Object System.Threading.Mutex($false, $mutexName)
+            try { $ownsMutex = $mutex.WaitOne(30000) }
+            catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
+            if (-not $ownsMutex) { throw 'Another Proofline installation is finishing. Retry shortly.' }
         }
-        $mutex = New-Object System.Threading.Mutex($false, $mutexName)
-        try { $ownsMutex = $mutex.WaitOne(30000) }
-        catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
-        if (-not $ownsMutex) { throw 'Another Proofline installation is finishing. Retry shortly.' }
 
         try {
             [void] [System.IO.Directory]::CreateDirectory($destinationDir)

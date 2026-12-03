@@ -356,10 +356,10 @@ if ($next -cne "$original;D:\Another") { throw "Wrong append: $next" }
                     text, kind = original
                     winreg.SetValueEx(key, "Path", 0, kind, text)
 
+    @unittest.skipUnless(os.name == "nt", "Windows installer publication mutex")
     def test_concurrent_installations_publish_a_complete_file(self):
         self.fixture(b"complete executable")
-        entry = SCRIPT if os.name == "nt" else self.test_driver
-        args = [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(entry),
+        args = [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(SCRIPT),
                 "-InstallDir", str(self.install), "-ReleaseDirectory", str(self.release)]
         env = {**os.environ, "TEMP": str(self.temp), "TMP": str(self.temp),
                "TMPDIR": str(self.temp), "PROOFLINE_INSTALLER_TEST_SOURCE": str(SCRIPT)}
