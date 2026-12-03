@@ -1,8 +1,6 @@
 name: Windows installer
 
 on:
-  push:
-    branches: [windows-cli-installer]
   pull_request:
     paths:
       - 'install.ps1'

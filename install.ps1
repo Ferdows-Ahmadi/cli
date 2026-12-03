@@ -36,7 +36,7 @@ function Save-ProoflineReleaseFile([string] $Curl, [string] $Url, [string] $File
         throw "Release file unavailable (HTTP failure): $Url. Check the version and Windows assets."
     }
     if ($exitCode -ne 0) {
-        throw "Could not download $Url (curl exit $exitCode). Check your connection and retry."
+        throw "Download failed (curl exit $exitCode). Check your connection and retry. URL: $Url"
     }
 }
 
