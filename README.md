@@ -34,7 +34,8 @@ PATH. Run `proofline --version` in that same shell. Already-running apps
 (including terminal launchers) may keep their old environment; if a new
 terminal still cannot find the command, sign out and back in. If an older
 copy comes first on PATH, check `Get-Command proofline -All` or run the full
-path shown by the installer.
+path shown by the installer. Avoid changing the user PATH in another
+program while the installer is configuring it.
 
 For an offline install, save `proofline-x86_64-pc-windows-msvc.tar.gz` and
 `SHA256SUMS` from the same [official release](https://github.com/prooflinedev/cli/releases)
@@ -58,9 +59,11 @@ If an update cannot replace the executable, close running Proofline
 processes and check the install folder permissions before retrying. For
 download failures, check network access to GitHub, or use offline mode.
 An identical verified executable is left in place. Rerun the installer to
-update; `proofline update` and the Unix installer do not install Windows
-binaries. Run `proofline login` separately to sign in using Windows
-Credential Manager.
+update. If you used a custom destination, pass the same `-InstallDir` again.
+Use a user-owned destination; simultaneous installs by different users into
+a shared directory are not coordinated.
+`proofline update` and the Unix installer do not install Windows binaries.
+Run `proofline login` separately to sign in using Windows Credential Manager.
 
 On Linux, coding agents that omit `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`
 can still use the stored sign-in when the standard `/run/user/<uid>/bus` socket

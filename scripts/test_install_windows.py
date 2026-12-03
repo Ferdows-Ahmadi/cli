@@ -39,6 +39,11 @@ class WindowsInstaller(unittest.TestCase):
 param([string] $Version, [string] $InstallDir, [string] $ReleaseDirectory)
 . $env:PROOFLINE_INSTALLER_TEST_SOURCE
 if ($env:FIXTURE_LOG) {
+    $fixtureRealToolLookup = ${function:Get-ProoflineTool}
+    function Get-ProoflineTool([string] $Name) {
+        if ($Name -in @('curl', 'curl.exe')) { return 'fixture-curl' }
+        & $fixtureRealToolLookup $Name
+    }
     function Invoke-ProoflineCurl([string] $Curl, [string[]] $Arguments) {
         if ($Arguments[0] -cne '--disable' -or
             $Arguments[([array]::IndexOf($Arguments, '--proto') + 1)] -cne '=https' -or
@@ -208,17 +213,19 @@ Install-Proofline @PSBoundParameters
                 self.mock_release(tag)
                 log = Path(env["FIXTURE_LOG"])
                 log.write_text("", encoding="ascii")
-                result = self.run_installer(*args, local=False, extra_environment=env)
+                destination = self.root / tag
+                result = self.run_installer(*args, local=False, extra_environment=env,
+                                            install_dir=destination)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 base = f"https://github.com/prooflinedev/cli/releases/download/{tag}"
                 requests = [f"{base}/SHA256SUMS", f"{base}/{ARCHIVE}"]
                 if not args:
                     requests.insert(0, "https://api.github.com/repos/prooflinedev/cli/releases/latest")
                 self.assertEqual(log.read_text().splitlines(), requests)
-                self.assertEqual(self.executable.read_bytes(), tag.encode())
+                self.assertEqual((destination / "proofline.exe").read_bytes(), tag.encode())
 
     def test_invalid_latest_metadata_is_rejected(self):
-        for metadata in ('{', '{}', '[]', '{"tag_name":123}', '{"tag_name":"v1.2.3-rc1"}'):
+        for metadata in ('{', '{}', '[]', '[{"tag_name":"v1.2.3"}]', '{"tag_name":123}', '{"tag_name":"v1.2.3-rc1"}'):
             with self.subTest(metadata=metadata):
                 result = self.run_installer(local=False, extra_environment=self.mock_environment(
                     FIXTURE_METADATA=metadata))
@@ -272,6 +279,17 @@ Install-Proofline @PSBoundParameters
         self.assertIn("Cannot find", result.stderr)
         self.assertIn("on PATH", result.stderr)
 
+    def test_invalid_default_destination_is_rejected(self):
+        command = ("$ErrorActionPreference = 'Stop'; "
+                   ". $env:PROOFLINE_INSTALLER_TEST_SOURCE; "
+                   "Install-Proofline -ReleaseDirectory $env:FIXTURE_DIR")
+        for path in ("", "relative-folder", "C:drive-relative"):
+            with self.subTest(path=path):
+                result = self.run_console(command, {"LOCALAPPDATA": path,
+                                                   "FIXTURE_DIR": str(self.release)})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("LOCALAPPDATA must be an absolute Windows directory", result.stderr)
+
     def test_destination_cannot_be_created_under_a_file(self):
         self.fixture(b"valid")
         parent = self.root / "not a folder"
@@ -322,8 +340,10 @@ Install-Proofline @PSBoundParameters
 . $env:PROOFLINE_INSTALLER_TEST_SOURCE
 $env:PROOFLINE_EXAMPLE = 'C:\Outer Folder'
 $original = '"%PROOFLINE_EXAMPLE%\bin\";C:\Something'
-$same = Get-ProoflinePathValue $original 'c:\outer folder\BIN'
+$same = Get-ProoflinePathValue $original 'c:\outer folder\BIN' -ExpandEntries
 if ($same -cne $original) { throw "PATH changed: $same" }
+$literal = Get-ProoflinePathValue $original 'c:\outer folder\BIN'
+if ($literal -cne "$original;c:\outer folder\BIN") { throw "Unexpected expansion: $literal" }
 $next = Get-ProoflinePathValue $original 'D:\Another'
 if ($next -cne "$original;D:\Another") { throw "Wrong append: $next" }
 """)
@@ -349,6 +369,16 @@ if ($next -cne "$original;D:\Another") { throw "Wrong append: $next" }
                     self.assertIn("User PATH is configured", result.stdout)
                     self.assertEqual(winreg.QueryValueEx(key, "Path"),
                                      (f"{initial};{self.install}", winreg.REG_EXPAND_SZ))
+                literal = r"%PROOFLINE_TEST_DIR%"
+                for registry_kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                    with self.subTest(registry_kind=registry_kind):
+                        winreg.SetValueEx(key, "Path", 0, registry_kind, literal)
+                        result = self.run_installer(
+                            "-AddToPath", extra_environment={"PROOFLINE_TEST_DIR": str(self.install)}
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        wanted = literal if registry_kind == winreg.REG_EXPAND_SZ else f"{literal};{self.install}"
+                        self.assertEqual(winreg.QueryValueEx(key, "Path"), (wanted, registry_kind))
             finally:
                 if original is None:
                     winreg.DeleteValue(key, "Path")
@@ -365,13 +395,14 @@ if ($next -cne "$original;D:\Another") { throw "Wrong append: $next" }
                "TMPDIR": str(self.temp), "PROOFLINE_INSTALLER_TEST_SOURCE": str(SCRIPT)}
         with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as a:
             with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as b:
-                for process in (a, b):
-                    try:
+                try:
+                    for process in (a, b):
                         _, stderr = process.communicate(timeout=40)
-                    finally:
+                        self.assertEqual(process.returncode, 0, stderr)
+                finally:
+                    for process in (a, b):
                         if process.poll() is None:
                             process.kill()
-                    self.assertEqual(process.returncode, 0, stderr)
         self.assertEqual(self.executable.read_bytes(), b"complete executable")
         self.assertEqual(list(self.install.iterdir()), [self.executable])
         self.assertEqual(list(self.temp.iterdir()), [])
