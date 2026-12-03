@@ -2,7 +2,7 @@
 
 The command-line client for the [Proofline review API](https://proofline.sh/docs/). See the [CLI documentation](https://proofline.sh/docs/cli/) for commands.
 
-This repository is the published distribution of the Proofline CLI. `openapi.public.json` is the generated public API contract pinned for this revision. During the build, `build.rs` generates request URLs for the operations it declares. [Open an issue](https://github.com/prooflinedev/cli/issues) for changes to `openapi.public.json`, generated code, or workflows. Pull requests are welcome for the hand-written installer in `install.sh`, commands in `src/`, release scripts in `scripts/`, and tests in `tests/`.
+This repository is the published distribution of the Proofline CLI. `openapi.public.json` is the generated public API contract pinned for this revision. During the build, `build.rs` generates request URLs for the operations it declares. [Open an issue](https://github.com/prooflinedev/cli/issues) for changes to `openapi.public.json`, generated code, or workflows. Pull requests are welcome for the hand-written installers in `install.sh` and `install.ps1`, commands in `src/`, release scripts in `scripts/`, and tests in `tests/`.
 
 ## Installation and setup
 
@@ -14,7 +14,53 @@ A coding agent can continue setup from its shell without an MCP restart. `proofl
 
 ### Windows installation
 
-Official releases include `proofline-x86_64-pc-windows-msvc.tar.gz` with `proofline.exe`. Download the archive and `SHA256SUMS` from the same GitHub release, and compare its SHA-256 hash using `Get-FileHash -Algorithm SHA256`. Extract the archive with `tar -xzf` and put `proofline.exe` in a directory on `PATH`. Run `proofline login` to store credentials in Windows Credential Manager. To update, close running Proofline processes and replace the executable from a verified release. The Unix shell installer and self-update command do not install Windows binaries: `proofline update` refuses on Windows and names the archive, and the update notice names the new version's archive download instead of `proofline update`.
+On Windows x64, open [`install.ps1`](install.ps1) on GitHub and download the
+raw file, or use the copy from a local checkout. Review the script before
+running it in Windows PowerShell 5.1 or PowerShell 7. You need `tar.exe`
+and, for online installs, `curl.exe` on PATH. The default destination is
+`%LOCALAPPDATA%\Proofline\bin`; it does not require administrator access.
+
+```powershell
+.\install.ps1 -AddToPath                       # Latest release; optional user PATH
+.\install.ps1 -Version 0.11.12                 # Pin a release (with or without v)
+.\install.ps1 -InstallDir 'C:\Tools\Proofline Bin'
+& "$env:LOCALAPPDATA\Proofline\bin\proofline.exe" --version
+```
+
+Without `-AddToPath`, no PATH changes are made. With it, the installer
+appends the destination if it is not already present, updates the running
+PowerShell process, and saves the user setting without modifying machine
+PATH. Run `proofline --version` in that same shell. Already-running apps
+(including terminal launchers) may keep their old environment; if a new
+terminal still cannot find the command, sign out and back in. If an older
+copy comes first on PATH, check `Get-Command proofline -All` or run the full
+path shown by the installer.
+
+For an offline install, save `proofline-x86_64-pc-windows-msvc.tar.gz` and
+`SHA256SUMS` from the same [official release](https://github.com/prooflinedev/cli/releases)
+in one folder. Do not combine this mode with `-Version`.
+
+```powershell
+.\install.ps1 -ReleaseDirectory 'C:\Downloads\Proofline Release'
+```
+
+The installer fetches only over HTTPS, checks the archive against the
+release's checksum before extraction, and expects one root-level
+`proofline.exe`. A checksum detects a mismatch against the expected hash;
+it does not authenticate the publisher independently of the release source.
+Do not use an archive and checksum from an untrusted source.
+
+If Windows blocks the downloaded script, first verify that it came from
+the GitHub repository you intended to use and review it. On a machine whose
+policy allows the script, use `Unblock-File -LiteralPath .\install.ps1`
+on that file only. Do not change organization-wide execution settings.
+If an update cannot replace the executable, close running Proofline
+processes and check the install folder permissions before retrying. For
+download failures, check network access to GitHub, or use offline mode.
+An identical verified executable is left in place. Rerun the installer to
+update; `proofline update` and the Unix installer do not install Windows
+binaries. Run `proofline login` separately to sign in using Windows
+Credential Manager.
 
 On Linux, coding agents that omit `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`
 can still use the stored sign-in when the standard `/run/user/<uid>/bus` socket
