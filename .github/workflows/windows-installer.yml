@@ -61,12 +61,15 @@ jobs:
             Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
           }
       - name: Default install and persistent PATH as a standard Windows user
+        shell: powershell
+        env:
+          STANDARD_USER_SHELL: ${{ matrix.shell }}
         run: |
           $ErrorActionPreference = 'Stop'
           $user = 'pltest' + [guid]::NewGuid().ToString('N').Substring(0, 8)
           $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'Aa!9') -AsPlainText -Force
           $root = Join-Path $env:PUBLIC ('Proofline QA ' + $user)
-          $shell = (Get-Process -Id $PID).Path
+          $shell = (Get-Command "$env:STANDARD_USER_SHELL.exe" -CommandType Application).Source
           $originalMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
           try {
             New-Item -ItemType Directory -Path $root | Out-Null
@@ -93,11 +96,12 @@ jobs:
           }
           # Start-Process -Credential can inherit the runner's environment under pwsh.
           # Resolve writable locations from the loaded standard user's actual profile.
-          $profilePath = [Environment]::GetFolderPath('LocalApplicationData')
+          $sid = $identity.User.Value
+          $key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
+          $homePath = (Get-ItemProperty -LiteralPath $key -Name ProfileImagePath).ProfileImagePath
           $actualUser = $identity.Name.Split('\')[-1]
-          if ($profilePath -notlike "*\$actualUser\*") {
-            throw "Wrong LocalAppData for $actualUser : $profilePath"
-          }
+          if ((Split-Path -Leaf $homePath) -ine $actualUser) { throw 'Wrong standard-user profile.' }
+          $profilePath = Join-Path ([Environment]::ExpandEnvironmentVariables($homePath)) 'AppData\Local'
           $env:LOCALAPPDATA = $profilePath
           $env:TEMP = Join-Path $profilePath 'Temp'
           $env:TMP = $env:TEMP
@@ -120,7 +124,8 @@ jobs:
             }
             1..2 | ForEach-Object {
               & (Join-Path $PSScriptRoot 'install.ps1') -ReleaseDirectory $PSScriptRoot -AddToPath
-              if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $wanted) {
+              if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $wanted -or
+                  (Get-ItemProperty -LiteralPath "Registry::HKEY_USERS\$sid\Environment" -Name Path).Path -cne $wanted) {
                 throw 'The existing user PATH changed or the new entry was duplicated.'
               }
               if (@($env:Path -split ';' | Where-Object { $_ -ieq $expected }).Count -ne 1) {
