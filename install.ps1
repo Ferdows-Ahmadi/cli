@@ -92,6 +92,49 @@ function Remove-ProoflineStagingItem([string] $Path, [switch] $Recurse) {
     }
 }
 
+function Expand-ProoflineExecutable([string] $Tar, [string] $Work) {
+    $limit = 64MB
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $Tar
+    $startInfo.WorkingDirectory = $Work
+    # Fixed relative names avoid shell quoting and prevent archive-directed writes.
+    $startInfo.Arguments = '-xOzf proofline-x86_64-pc-windows-msvc.tar.gz -- proofline.exe'
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.CreateNoWindow = $true
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $inputStream = $process.StandardOutput.BaseStream
+        $outputStream = [IO.File]::Open((Join-Path $Work 'proofline.exe'), [IO.FileMode]::CreateNew)
+        try {
+            $buffer = New-Object byte[] 65536
+            while (($count = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                if ($outputStream.Length + $count -gt $limit) {
+                    throw 'Expanded proofline.exe exceeds the 64 MiB extraction limit.'
+                }
+                $outputStream.Write($buffer, 0, $count)
+            }
+        } finally {
+            $outputStream.Dispose()
+        }
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            throw 'Could not extract proofline.exe from the verified archive.'
+        }
+    } finally {
+        # A rejected archive may still have an extractor blocked on its stdout pipe.
+        try {
+            if (-not $process.HasExited) {
+                try { $process.Kill() }
+                catch [InvalidOperationException] { if (-not $process.HasExited) { throw } }
+            }
+            $process.WaitForExit()
+        } finally {
+            $process.Dispose()
+        }
+    }
+}
+
 function Install-Proofline {
     [CmdletBinding()]
     param(
@@ -208,10 +251,7 @@ function Install-Proofline {
         if ($LASTEXITCODE -ne 0 -or $entries.Count -ne 1 -or $entries[0] -cnotmatch '^-.*[ \t]proofline\.exe\z') {
             throw "$archiveName must contain only the root-level proofline.exe."
         }
-        & $tar -xzf $archive -C $work -- proofline.exe
-        if ($LASTEXITCODE -ne 0) {
-            throw "Could not extract proofline.exe from $archiveName."
-        }
+        Expand-ProoflineExecutable $tar $work
         $candidate = Get-Item -LiteralPath (Join-Path $work 'proofline.exe') -Force
         if ($candidate.PSIsContainer -or $candidate.Length -eq 0 -or
             ($candidate.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {

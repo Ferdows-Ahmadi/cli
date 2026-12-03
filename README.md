@@ -20,22 +20,31 @@ running it in Windows PowerShell 5.1 or PowerShell 7. You need `tar.exe`
 and, for online installs, `curl.exe` on PATH. The default destination is
 `%LOCALAPPDATA%\Proofline\bin`; it does not require administrator access.
 
+For a default installation, optionally add it to your user PATH:
+
 ```powershell
-.\install.ps1 -AddToPath                       # Latest release; optional user PATH
-.\install.ps1 -Version 0.11.12                 # Pin a release (with or without v)
-.\install.ps1 -InstallDir 'C:\Tools\Proofline Bin'
+.\install.ps1 -AddToPath
 & "$env:LOCALAPPDATA\Proofline\bin\proofline.exe" --version
 ```
 
-Without `-AddToPath`, no PATH changes are made. With it, the installer
-appends the destination if it is not already present, updates the running
+To pin a release (with or without the leading `v`) in a custom directory,
+without changing PATH:
+
+```powershell
+.\install.ps1 -Version 0.11.12 -InstallDir 'C:\Tools\Proofline Bin'
+& 'C:\Tools\Proofline Bin\proofline.exe' --version
+```
+
+Without `-AddToPath`, no PATH changes are made. If the installer confirms
+the PATH update, it preserves existing entries, updates the running
 PowerShell process, and saves the user setting without modifying machine
-PATH. Run `proofline --version` in that same shell. Already-running apps
-(including terminal launchers) may keep their old environment; if a new
-terminal still cannot find the command, sign out and back in. If an older
-copy comes first on PATH, check `Get-Command proofline -All` or run the full
-path shown by the installer. Avoid changing the user PATH in another
-program while the installer is configuring it.
+PATH. Run `proofline --version` in that same shell. If the installer warns
+that PATH could not be updated, use the full executable path it prints.
+Already-running apps (including terminal launchers) may keep their old
+environment; if a new terminal still cannot find the command, sign out and
+back in. If an older copy comes first on PATH, check
+`Get-Command proofline -All` or use the full path. Avoid changing the user
+PATH in another program while the installer is configuring it.
 
 For an offline install, save `proofline-x86_64-pc-windows-msvc.tar.gz` and
 `SHA256SUMS` from the same [official release](https://github.com/prooflinedev/cli/releases)
@@ -47,7 +56,9 @@ in one folder. Do not combine this mode with `-Version`.
 
 The installer fetches only over HTTPS, checks the archive against the
 release's checksum before extraction, and expects one root-level
-`proofline.exe`. A checksum detects a mismatch against the expected hash;
+`proofline.exe`. It stops extraction if that file would exceed 64 MiB; a
+rejected archive leaves the existing installation untouched. A checksum
+detects a mismatch against the expected hash;
 it does not authenticate the publisher independently of the release source.
 Do not use an archive and checksum from an untrusted source.
 

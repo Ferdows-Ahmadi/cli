@@ -165,6 +165,21 @@ Install-Proofline @PSBoundParameters
         self.assertIn("must contain only the root-level", result.stderr)
         self.assertFalse(self.install.exists())
 
+    def test_extraction_limit_accepts_boundary_and_preserves_install_on_overflow(self):
+        limit = 64 * 1024 * 1024
+        self.fixture(b"a" * limit)
+        boundary = self.run_installer()
+        self.assertEqual(boundary.returncode, 0, boundary.stderr)
+        self.assertEqual(self.executable.stat().st_size, limit)
+        before = hashlib.sha256(self.executable.read_bytes()).hexdigest()
+
+        self.fixture(b"b" * (limit + 1))
+        oversized = self.run_installer()
+        self.assertNotEqual(oversized.returncode, 0)
+        self.assertIn("64 MiB extraction limit", oversized.stderr)
+        self.assertEqual(self.executable.stat().st_size, limit)
+        self.assertEqual(hashlib.sha256(self.executable.read_bytes()).hexdigest(), before)
+
     def test_rejects_empty_executable(self):
         self.fixture(b"")
         result = self.run_installer()
