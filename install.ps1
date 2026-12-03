@@ -7,10 +7,72 @@ param(
     [ValidateNotNullOrEmpty()]
     [string] $InstallDir,
     [ValidateNotNullOrEmpty()]
-    [string] $ReleaseDirectory
+    [string] $ReleaseDirectory,
+    [switch] $AddToPath
 )
 
-# Dot-sourcing only defines the implementation for offline fixture tests.
+# Dot-sourcing defines functions only. The fixture suite mocks the transport
+# here; the public installer does not accept alternate endpoints or checksums.
+function Get-ProoflineTool([string] $Name) {
+    $tool = Get-Command $Name -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+    if (-not $tool) {
+        $purpose = if ($Name -like 'curl*') { ' (required for online installation; see -ReleaseDirectory for offline use)' } else { ' (required to read the release archive)' }
+        throw "Cannot find $Name on PATH$purpose."
+    }
+    return $tool.Source
+}
+
+function Invoke-ProoflineCurl([string] $Curl, [string[]] $Arguments) {
+    & $Curl @Arguments | Out-Null
+    return $LASTEXITCODE
+}
+
+function Save-ProoflineReleaseFile([string] $Curl, [string] $Url, [string] $File) {
+    $arguments = @('--disable', '--proto', '=https', '--proto-redir', '=https',
+        '--tlsv1.2', '--fail', '--silent', '--show-error', '--location',
+        '--connect-timeout', '15', '--max-time', '180', '--output', $File, '--', $Url)
+    $exitCode = Invoke-ProoflineCurl $Curl $arguments
+    if ($exitCode -eq 22) {
+        throw "Release file unavailable (HTTP failure): $Url. Check the version and Windows assets."
+    }
+    if ($exitCode -ne 0) {
+        throw "Could not download $Url (curl exit $exitCode). Check your connection and retry."
+    }
+}
+
+function Get-ProoflinePathValue([string] $Current, [string] $Directory) {
+    foreach ($entry in ($Current -split ';')) {
+        $expanded = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
+        if ($expanded.TrimEnd([char[]] @('\', '/')) -ieq $Directory.TrimEnd([char[]] @('\', '/'))) {
+            return $Current
+        }
+    }
+    if (-not $Current) { return $Directory }
+    if ($Current.EndsWith(';')) { return $Current + $Directory }
+    return "$Current;$Directory"
+}
+
+function Add-ProoflineUserPath([string] $Directory) {
+    # Read the unexpanded value and keep REG_EXPAND_SZ when already present.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        $raw = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $raw) {
+            $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        } else {
+            $kind = $key.GetValueKind('Path')
+            if ($kind -notin @([Microsoft.Win32.RegistryValueKind]::String, [Microsoft.Win32.RegistryValueKind]::ExpandString)) {
+                throw 'The existing user PATH is not a string registry value.'
+            }
+        }
+        $next = Get-ProoflinePathValue $raw $Directory
+        if ($next -cne $raw) { $key.SetValue('Path', $next, $kind) }
+    } finally {
+        $key.Dispose()
+    }
+    $env:Path = Get-ProoflinePathValue $env:Path $Directory
+}
+
 function Install-Proofline {
     [CmdletBinding()]
     param(
@@ -18,7 +80,8 @@ function Install-Proofline {
         [ValidateNotNullOrEmpty()]
         [string] $InstallDir = [System.IO.Path]::Combine($env:LOCALAPPDATA, 'Proofline', 'bin'),
         [ValidateNotNullOrEmpty()]
-        [string] $ReleaseDirectory
+        [string] $ReleaseDirectory,
+        [switch] $AddToPath
     )
 
     Set-StrictMode -Version Latest
@@ -27,14 +90,6 @@ function Install-Proofline {
     $PSNativeCommandUseErrorActionPreference = $false
     $archiveName = 'proofline-x86_64-pc-windows-msvc.tar.gz'
     $versionNumber = '[0-9]+\.[0-9]+\.[0-9]+'
-
-    function Save-ReleaseFile([string] $Url, [string] $File) {
-        & $curl --disable --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent `
-            --show-error --location --connect-timeout 15 --max-time 180 --output $File -- $Url
-        if ($LASTEXITCODE -ne 0) {
-            throw "Could not download $Url. Nothing was installed."
-        }
-    }
 
     function Get-ExpectedHash([string] $File) {
         $name = [Regex]::Escape($archiveName)
@@ -52,45 +107,65 @@ function Install-Proofline {
     }
 
     if ($PSBoundParameters.ContainsKey('Version') -and $Version -cnotmatch "^v?${versionNumber}\z") {
-        throw 'Use a release version such as 0.3.9 or v0.3.9.'
+        throw 'Use a release version such as 0.11.12 or v0.11.12.'
     }
     if ($ReleaseDirectory -and $PSBoundParameters.ContainsKey('Version')) {
         throw 'Use either -Version or -ReleaseDirectory, not both.'
     }
 
-    $tarName = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'tar.exe' } else { 'tar' }
-    $tar = (Get-Command $tarName -CommandType Application -TotalCount 1).Source
+    $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+    $tar = Get-ProoflineTool $(if ($windows) { 'tar.exe' } else { 'tar' })
+    if (-not $ReleaseDirectory) {
+        $curl = Get-ProoflineTool $(if ($windows) { 'curl.exe' } else { 'curl' })
+    }
+    $provider = $null
+    $drive = $null
     $destinationDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
-        $InstallDir
+        $InstallDir, [ref] $provider, [ref] $drive
     )
+    if ($provider.Name -ne 'FileSystem') { throw '-InstallDir must be a filesystem directory.' }
+    if ($AddToPath -and $destinationDir -match '[;"%]') {
+        throw '-AddToPath requires an installation path without semicolons, quotes or percent signs.'
+    }
     $destination = Join-Path $destinationDir 'proofline.exe'
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ("proofline-download-" + [Guid]::NewGuid())
     $staged = $null
     $backup = $null
     $keepBackup = $false
+    $mutex = $null
+    $ownsMutex = $false
     try {
         [void] [System.IO.Directory]::CreateDirectory($work)
         $archive = Join-Path $work $archiveName
         $checksums = Join-Path $work 'SHA256SUMS'
         if ($ReleaseDirectory) {
-            Copy-Item -LiteralPath (Join-Path $ReleaseDirectory $archiveName) -Destination $archive
-            Copy-Item -LiteralPath (Join-Path $ReleaseDirectory 'SHA256SUMS') -Destination $checksums
+            foreach ($name in @($archiveName, 'SHA256SUMS')) {
+                $source = Join-Path $ReleaseDirectory $name
+                if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+                    throw "Offline release file is missing: $source"
+                }
+                Copy-Item -LiteralPath $source -Destination $work
+            }
             $label = 'from local release files'
         } else {
-            $curlName = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'curl.exe' } else { 'curl' }
-            $curl = (Get-Command $curlName -CommandType Application -TotalCount 1).Source
             if (-not $Version) {
                 $metadata = Join-Path $work 'release.json'
-                Save-ReleaseFile 'https://api.github.com/repos/prooflinedev/cli/releases/latest' $metadata
-                $Version = (Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json).tag_name
-                if ($Version -isnot [string] -or $Version -cnotmatch "^v${versionNumber}\z") {
-                    throw 'GitHub did not return a valid Proofline release tag.'
+                Save-ProoflineReleaseFile $curl 'https://api.github.com/repos/prooflinedev/cli/releases/latest' $metadata
+                try {
+                    $releaseInfo = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json
+                    if ($releaseInfo -isnot [pscustomobject]) { throw 'Expected a JSON object.' }
+                    $Version = $releaseInfo.PSObject.Properties['tag_name'].Value
+                    if ($Version -isnot [string] -or $Version -cnotmatch "^v${versionNumber}\z") {
+                        throw 'Expected a stable release tag.'
+                    }
+                } catch {
+                    throw 'GitHub did not return valid Proofline release metadata. Retry or specify -Version.'
                 }
             }
             $tag = 'v' + ($Version -creplace '^v', '')
             $release = "https://github.com/prooflinedev/cli/releases/download/$tag"
-            Save-ReleaseFile "$release/SHA256SUMS" $checksums
-            Save-ReleaseFile "$release/$archiveName" $archive
+            Save-ProoflineReleaseFile $curl "$release/SHA256SUMS" $checksums
+            Save-ProoflineReleaseFile $curl "$release/$archiveName" $archive
             $label = $tag
         }
 
@@ -101,8 +176,8 @@ function Install-Proofline {
         }
 
         # Official archives contain one root-level executable; extract nothing else.
-        $entries = @(& $tar -tzf $archive)
-        if ($LASTEXITCODE -ne 0 -or $entries.Count -ne 1 -or $entries[0] -cne 'proofline.exe') {
+        $entries = @(& $tar -tvzf $archive)
+        if ($LASTEXITCODE -ne 0 -or $entries.Count -ne 1 -or $entries[0] -cnotmatch '^-.*[ \t]proofline\.exe\z') {
             throw "$archiveName must contain only the root-level proofline.exe."
         }
         & $tar -xzf $archive -C $work -- proofline.exe
@@ -115,36 +190,70 @@ function Install-Proofline {
             throw 'The archive did not contain a nonempty regular proofline.exe.'
         }
 
-        [void] [System.IO.Directory]::CreateDirectory($destinationDir)
-        $stem = ".proofline-" + [Guid]::NewGuid()
-        $staged = Join-Path $destinationDir "$stem.tmp"
-        $backup = Join-Path $destinationDir "$stem.bak"
-        [System.IO.File]::Copy($candidate.FullName, $staged)
-        try {
-            if ([System.IO.File]::Exists($destination)) {
-                [System.IO.File]::Replace($staged, $destination, $backup)
-            } else {
-                [System.IO.File]::Move($staged, $destination)
-            }
-        } catch {
-            if ([System.IO.File]::Exists($backup)) {
-                try {
-                    # On a failed replacement keep the original, including after a partial OS error.
-                    if ([System.IO.File]::Exists($destination)) {
-                        [System.IO.File]::Replace($backup, $destination, [NullString]::Value)
-                    } else {
-                        [System.IO.File]::Move($backup, $destination)
-                    }
-                } catch {
-                    $keepBackup = $true
-                    throw "Could not restore the previous executable. It is backed up at $backup."
-                }
-            }
-            throw "Could not replace $destination. Close running Proofline processes and check folder permissions, then retry."
+        # Serialize publication (including optional PATH changes) per user.
+        # The lock does not cover the network, and leaves no lock file behind.
+        $mutexName = 'Proofline-WindowsInstaller'
+        if ($windows) {
+            $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            try { $mutexName = "Global\$mutexName-$($identity.User.Value)" }
+            finally { $identity.Dispose() }
         }
+        $mutex = New-Object System.Threading.Mutex($false, $mutexName)
+        try { $ownsMutex = $mutex.WaitOne(30000) }
+        catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
+        if (-not $ownsMutex) { throw 'Another Proofline installation is finishing. Retry shortly.' }
 
-        Write-Output "Installed Proofline $label at $destination"
-        Write-Output 'PATH was not changed. Use the full path or add the install directory to your user PATH yourself.'
+        try {
+            [void] [System.IO.Directory]::CreateDirectory($destinationDir)
+        } catch {
+            throw "Cannot create installation folder $destinationDir. Check permissions or choose -InstallDir."
+        }
+        $unchanged = [System.IO.File]::Exists($destination) -and
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $candidate.FullName).Hash -eq
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash
+        if ($unchanged) {
+            Write-Output "Proofline $label is already installed at $destination (identical verified executable)."
+        } else {
+            $stem = ".proofline-" + [Guid]::NewGuid()
+            $staged = Join-Path $destinationDir "$stem.tmp"
+            $backup = Join-Path $destinationDir "$stem.bak"
+            try {
+                [System.IO.File]::Copy($candidate.FullName, $staged)
+                if ([System.IO.File]::Exists($destination)) {
+                    [System.IO.File]::Replace($staged, $destination, $backup)
+                } else {
+                    [System.IO.File]::Move($staged, $destination)
+                }
+            } catch {
+                if ([System.IO.File]::Exists($backup)) {
+                    try {
+                        # On a failed replacement keep the original, including after a partial OS error.
+                        if ([System.IO.File]::Exists($destination)) {
+                            [System.IO.File]::Replace($backup, $destination, [NullString]::Value)
+                        } else {
+                            [System.IO.File]::Move($backup, $destination)
+                        }
+                    } catch {
+                        $keepBackup = $true
+                        throw "Could not restore the previous executable. It is backed up at $backup."
+                    }
+                }
+                throw "Could not replace $destination. Close running Proofline processes and check folder permissions, then retry."
+            }
+            Write-Output "Installed Proofline $label at $destination"
+        }
+        if ($AddToPath) {
+            try {
+                Add-ProoflineUserPath $destinationDir
+                Write-Output 'User PATH is configured. If a new terminal does not see it, sign out and back in.'
+            } catch {
+                Write-Warning "Proofline is installed, but user PATH could not be updated: $_"
+            }
+        } else {
+            Write-Output 'PATH was not changed. To add it to your user PATH, rerun with -AddToPath.'
+        }
+        $quoted = $destination.Replace("'", "''")
+        Write-Output "Verify the install: & '$quoted' --version"
     } finally {
         foreach ($path in @($staged, $backup)) {
             if ($path -and -not ($keepBackup -and $path -eq $backup)) {
@@ -152,6 +261,10 @@ function Install-Proofline {
             }
         }
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        if ($mutex) {
+            if ($ownsMutex) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        }
     }
 }
 

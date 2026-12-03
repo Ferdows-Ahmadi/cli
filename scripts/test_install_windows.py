@@ -1,14 +1,13 @@
-"""Offline smoke tests for the Windows installer with exact-shape release fixtures."""
+"""Offline integration and mocked-transport tests for the Windows installer."""
 
 import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import unittest
@@ -35,16 +34,40 @@ class WindowsInstaller(unittest.TestCase):
         self.install = self.root / "installed tools"
         self.executable = self.install / "proofline.exe"
         self.test_driver = self.root / "fixture driver.ps1"
-        if os.name != "nt":
-            # Only the fixtures call the implementation directly on POSIX.
-            self.test_driver.write_text(
-                """[CmdletBinding()]
+        self.test_driver.write_text(
+            r"""[CmdletBinding()]
 param([string] $Version, [string] $InstallDir, [string] $ReleaseDirectory)
 . $env:PROOFLINE_INSTALLER_TEST_SOURCE
+if ($env:FIXTURE_LOG) {
+    function Invoke-ProoflineCurl([string] $Curl, [string[]] $Arguments) {
+        if ($Arguments[0] -cne '--disable' -or
+            $Arguments[([array]::IndexOf($Arguments, '--proto') + 1)] -cne '=https' -or
+            $Arguments[([array]::IndexOf($Arguments, '--proto-redir') + 1)] -cne '=https' -or
+            $Arguments[([array]::IndexOf($Arguments, '--tlsv1.2'))] -cne '--tlsv1.2') {
+            throw 'Missing transport restrictions.'
+        }
+        $out = $Arguments[([array]::IndexOf($Arguments, '--output') + 1)]
+        $url = $Arguments[-1]
+        Add-Content -LiteralPath $env:FIXTURE_LOG -Value $url -Encoding Ascii
+        if ($url -eq 'https://api.github.com/repos/prooflinedev/cli/releases/latest') {
+            [IO.File]::WriteAllText($out, $env:FIXTURE_METADATA)
+        } else {
+            $asset = $url -split '/'
+            if ($env:FIXTURE_FAIL -and ($asset[-1] -ne 'SHA256SUMS')) {
+                [IO.File]::WriteAllText($out, 'partial download')
+                return [int] $env:FIXTURE_FAIL
+            }
+            $source = Join-Path (Join-Path $env:FIXTURE_RELEASE $asset[-2]) $asset[-1]
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { return 22 }
+            Copy-Item -LiteralPath $source -Destination $out
+        }
+        return 0
+    }
+}
 Install-Proofline @PSBoundParameters
 """,
-                encoding="utf-8",
-            )
+            encoding="utf-8",
+        )
 
     def fixture(self, contents, *, name="proofline.exe", checksum="valid", release=None):
         release = release or self.release
@@ -68,7 +91,8 @@ Install-Proofline @PSBoundParameters
         self, *options, local=True, extra_environment=None, install_dir=None, public_entry=False
     ):
         destination = install_dir or self.install
-        entry = SCRIPT if os.name == "nt" or public_entry else self.test_driver
+        use_mock = extra_environment and extra_environment.get("FIXTURE_LOG")
+        entry = SCRIPT if public_entry or (os.name == "nt" and not use_mock) else self.test_driver
         result = subprocess.run(
             [
                 POWERSHELL,
@@ -163,70 +187,194 @@ Install-Proofline @PSBoundParameters
             self.assertEqual(locked.read(), b"old executable")
         self.assertEqual(self.executable.read_bytes(), b"old executable")
 
-    @unittest.skipIf(os.name == "nt", "POSIX shell mock; Windows uses curl.exe")
-    def test_latest_and_pinned_use_one_official_release(self):
-        mock_bin = self.root / "tools"
-        mock_bin.mkdir()
-        request_log = self.root / "requests.jsonl"
-        mock = mock_bin / "curl"
-        mock_source = self.root / "mock curl.py"
-        # Exercise the launcher with whitespace and a quote even if Python's
-        # real path happens to be simple on this machine.
-        interpreter = self.root / "fixture's Python"
-        interpreter.symlink_to(Path(sys.executable).resolve())
-        mock.write_text(
-            f'#!/bin/sh\nexec {shlex.quote(str(interpreter))} {shlex.quote(str(mock_source))} "$@"\n',
-            encoding="utf-8",
-        )
-        mock_source.write_text(
-            """import json, os, pathlib, shutil, sys
-arguments = sys.argv[1:]
-assert arguments[0] == "--disable"
-assert arguments[arguments.index("--proto") + 1] == "=https"
-assert arguments[arguments.index("--proto-redir") + 1] == "=https"
-output = pathlib.Path(arguments[arguments.index("--output") + 1])
-url = arguments[-1]
-with open(os.environ["FIXTURE_LOG"], "a") as log:
-    print(json.dumps(url), file=log)
-if url == "https://api.github.com/repos/prooflinedev/cli/releases/latest":
-    output.write_text(json.dumps({"tag_name": "v1.2.3"}))
-else:
-    tag, name = url.rsplit("/", 2)[1:]
-    root = pathlib.Path(os.environ["FIXTURE_RELEASE"])
-    shutil.copyfile(root / tag / name, output)
-""",
-            encoding="utf-8",
-        )
-        mock.chmod(0o755)
-        environment = {
-            "PATH": f"{mock_bin}{os.pathsep}{os.environ['PATH']}",
-            "FIXTURE_LOG": str(request_log),
+    def mock_environment(self, **overrides):
+        return {
+            "FIXTURE_LOG": str(self.root / "requests.txt"),
             "FIXTURE_RELEASE": str(self.release),
+            "FIXTURE_METADATA": json.dumps({"tag_name": "v1.2.3"}),
+            **overrides,
         }
-        for arguments, tag in [((), "v1.2.3"), (("-Version", "2.3.4"), "v2.3.4")]:
+
+    def mock_release(self, tag):
+        directory = self.release / tag
+        directory.mkdir()
+        self.fixture(tag.encode(), release=directory)
+        return directory
+
+    def test_latest_and_pinned_use_one_official_release(self):
+        env = self.mock_environment()
+        for args, tag in [((), "v1.2.3"), (("-Version", "2.3.4"), "v2.3.4")]:
             with self.subTest(tag=tag):
-                release = self.release / tag
-                release.mkdir()
-                content = f"mock release {tag}".encode("ascii")
-                self.fixture(content, release=release)
-                install = self.root / f"installed {tag}"
-                self.assertFalse(install.exists())
-                request_log.write_text("", encoding="utf-8")
-                result = self.run_installer(
-                    *arguments, local=False, extra_environment=environment, install_dir=install
-                )
+                self.mock_release(tag)
+                log = Path(env["FIXTURE_LOG"])
+                log.write_text("", encoding="ascii")
+                result = self.run_installer(*args, local=False, extra_environment=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 base = f"https://github.com/prooflinedev/cli/releases/download/{tag}"
-                expected = [
-                    f"{base}/SHA256SUMS",
-                    f"{base}/{ARCHIVE}",
-                ]
-                if not arguments:
-                    expected.insert(0, "https://api.github.com/repos/prooflinedev/cli/releases/latest")
-                self.assertEqual(
-                    [json.loads(line) for line in request_log.read_text().splitlines()], expected
-                )
-                self.assertEqual((install / "proofline.exe").read_bytes(), content)
+                requests = [f"{base}/SHA256SUMS", f"{base}/{ARCHIVE}"]
+                if not args:
+                    requests.insert(0, "https://api.github.com/repos/prooflinedev/cli/releases/latest")
+                self.assertEqual(log.read_text().splitlines(), requests)
+                self.assertEqual(self.executable.read_bytes(), tag.encode())
+
+    def test_invalid_latest_metadata_is_rejected(self):
+        for metadata in ('{', '{}', '[]', '{"tag_name":123}', '{"tag_name":"v1.2.3-rc1"}'):
+            with self.subTest(metadata=metadata):
+                result = self.run_installer(local=False, extra_environment=self.mock_environment(
+                    FIXTURE_METADATA=metadata))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("release metadata", result.stderr)
+                self.assertFalse(self.install.exists())
+
+    def test_unavailable_release_asset_does_not_change_existing_installation(self):
+        release = self.mock_release("v1.2.3")
+        (release / ARCHIVE).unlink()
+        self.install.mkdir()
+        self.executable.write_bytes(b"old executable")
+        result = self.run_installer(local=False, extra_environment=self.mock_environment())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Release file unavailable", result.stderr)
+        self.assertEqual(self.executable.read_bytes(), b"old executable")
+
+    def test_network_and_partial_download_failures_preserve_installation(self):
+        self.mock_release("v1.2.3")
+        self.install.mkdir()
+        self.executable.write_bytes(b"old executable")
+        for exit_code in ("6", "18", "28"):
+            with self.subTest(exit_code=exit_code):
+                result = self.run_installer(local=False, extra_environment=self.mock_environment(
+                    FIXTURE_FAIL=exit_code))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"curl exit {exit_code}", result.stderr)
+                self.assertEqual(self.executable.read_bytes(), b"old executable")
+
+    def test_corrupt_archive_with_correct_hash_is_rejected(self):
+        damaged = b"not a tar or gzip file"
+        (self.release / ARCHIVE).write_bytes(damaged)
+        digest = hashlib.sha256(damaged).hexdigest()
+        (self.release / "SHA256SUMS").write_text(f"{digest}  {ARCHIVE}\n", encoding="ascii")
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must contain only the root-level", result.stderr)
+        self.assertFalse(self.install.exists())
+
+    def test_missing_offline_assets_are_reported(self):
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Offline release file is missing", result.stderr)
+        self.assertFalse(self.install.exists())
+
+    def test_missing_dependency_error(self):
+        command = (". $env:PROOFLINE_INSTALLER_TEST_SOURCE; "
+                   "Get-ProoflineTool 'proofline-test-nonexistent-curl.exe'")
+        result = self.run_console(command)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot find", result.stderr)
+        self.assertIn("on PATH", result.stderr)
+
+    def test_destination_cannot_be_created_under_a_file(self):
+        self.fixture(b"valid")
+        parent = self.root / "not a folder"
+        parent.write_text("keep me")
+        result = self.run_installer(install_dir=parent / "child")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot create installation folder", result.stderr)
+        self.assertEqual(parent.read_text(), "keep me")
+
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("PROOFLINE_TEST_USER_PATH") == "1",
+                         "Windows ACL integration requires an explicitly disposable Windows user")
+    def test_windows_acl_denial_preserves_existing_file(self):
+        self.install.mkdir()
+        self.executable.write_bytes(b"old executable")
+        self.fixture(b"verified replacement")
+        who = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
+        sid = "*" + re.search(r"S-1-(?:[0-9]+-)*[0-9]+", who).group()
+        subprocess.run(["icacls", str(self.install), "/deny", f"{sid}:(WD,AD)"], check=True)
+        try:
+            result = self.run_installer()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("check folder permissions", result.stderr)
+            self.assertEqual(self.executable.read_bytes(), b"old executable")
+        finally:
+            subprocess.run(["icacls", str(self.install), "/remove:d", sid], check=True)
+
+    def test_identical_reinstall_does_not_replace_executable(self):
+        self.fixture(b"same executable")
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.executable.stat().st_mtime_ns
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already installed", result.stdout)
+        self.assertEqual(before, self.executable.stat().st_mtime_ns)
+
+    def run_console(self, command, environment=None):
+        return subprocess.run(
+            [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, timeout=30,
+            env={**os.environ, "PROOFLINE_INSTALLER_TEST_SOURCE": str(SCRIPT),
+                 **(environment or {})},
+        )
+
+    def test_path_normalization_preserves_original_and_avoids_duplicates(self):
+        result = self.run_console(
+            r"""$ErrorActionPreference = 'Stop'
+. $env:PROOFLINE_INSTALLER_TEST_SOURCE
+$env:PROOFLINE_EXAMPLE = 'C:\Outer Folder'
+$original = '"%PROOFLINE_EXAMPLE%\bin\";C:\Something'
+$same = Get-ProoflinePathValue $original 'c:\outer folder\BIN'
+if ($same -cne $original) { throw "PATH changed: $same" }
+$next = Get-ProoflinePathValue $original 'D:\Another'
+if ($next -cne "$original;D:\Another") { throw "Wrong append: $next" }
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("PROOFLINE_TEST_USER_PATH") == "1",
+                         "User registry integration requires an explicitly disposable Windows user")
+    def test_user_path_updates_registry_once(self):
+        # CI Windows user is disposable. Restore the exact original value and type.
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            try:
+                original = winreg.QueryValueEx(key, "Path")
+            except FileNotFoundError:
+                original = None
+            try:
+                initial = r"%SystemRoot%\fixture"
+                winreg.SetValueEx(key, "Path", 0, winreg.REG_EXPAND_SZ, initial)
+                self.fixture(b"fixture")
+                for _ in range(2):
+                    result = self.run_installer("-AddToPath")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("User PATH is configured", result.stdout)
+                    self.assertEqual(winreg.QueryValueEx(key, "Path"),
+                                     (f"{initial};{self.install}", winreg.REG_EXPAND_SZ))
+            finally:
+                if original is None:
+                    winreg.DeleteValue(key, "Path")
+                else:
+                    text, kind = original
+                    winreg.SetValueEx(key, "Path", 0, kind, text)
+
+    def test_concurrent_installations_publish_a_complete_file(self):
+        self.fixture(b"complete executable")
+        entry = SCRIPT if os.name == "nt" else self.test_driver
+        args = [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(entry),
+                "-InstallDir", str(self.install), "-ReleaseDirectory", str(self.release)]
+        env = {**os.environ, "TEMP": str(self.temp), "TMP": str(self.temp),
+               "TMPDIR": str(self.temp), "PROOFLINE_INSTALLER_TEST_SOURCE": str(SCRIPT)}
+        with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as a:
+            with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as b:
+                for process in (a, b):
+                    try:
+                        _, stderr = process.communicate(timeout=40)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                    self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(self.executable.read_bytes(), b"complete executable")
+        self.assertEqual(list(self.install.iterdir()), [self.executable])
+        self.assertEqual(list(self.temp.iterdir()), [])
 
 
 if __name__ == "__main__":

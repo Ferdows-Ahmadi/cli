@@ -12,23 +12,51 @@ On Linux and macOS, install the CLI with `curl -fsSL https://proofline.sh/cli | 
 
 ### Windows installation
 
-On Windows x64, run [`install.ps1`](install.ps1) in PowerShell from a local checkout of this repository:
+On Windows x64, open [`install.ps1`](install.ps1) on GitHub and download the
+raw file, or use the copy from a local checkout. Review the script before
+running it in Windows PowerShell 5.1 or PowerShell 7. You need `tar.exe`
+and, for online installs, `curl.exe` on PATH. The default destination is
+`%LOCALAPPDATA%\Proofline\bin`; it does not require administrator access.
 
 ```powershell
-.\install.ps1                        # Install or update to the latest release
-.\install.ps1 -Version 0.3.9         # Install a specific release
-.\install.ps1 -InstallDir 'C:\Tools\Proofline'
+.\install.ps1 -AddToPath                       # Latest release; optional user PATH
+.\install.ps1 -Version 0.11.12                 # Pin a release (with or without v)
+.\install.ps1 -InstallDir 'C:\Tools\Proofline Bin'
+& "$env:LOCALAPPDATA\Proofline\bin\proofline.exe" --version
 ```
 
-The installer downloads `proofline-x86_64-pc-windows-msvc.tar.gz` and `SHA256SUMS` from the same official GitHub release. It checks the archive before replacing `proofline.exe`. If a running Proofline process prevents an update, close it and run the installer again. Neither administrator access nor sign-in is needed to install to the default user directory, `%LOCALAPPDATA%\Proofline\bin`. The installer does not change `PATH`: use the full executable path, or add the install directory to your user `PATH` yourself. To sign in separately, run `proofline login`; on Windows it stores credentials in Windows Credential Manager.
+Without `-AddToPath`, no PATH changes are made. With it, the installer
+appends the destination if it is not already present, updates the running
+shell, and saves the user setting without modifying machine PATH. If a new
+terminal still cannot find the command, sign out and back in. If an older
+copy comes first on PATH, check `Get-Command proofline -All` or run the full
+path shown by the installer.
 
-To install offline, download the archive and `SHA256SUMS` from the same [official GitHub release](https://github.com/prooflinedev/cli/releases/) into a folder, for example `C:\Downloads\Proofline Release`. Pass the path to that folder:
+For an offline install, save `proofline-x86_64-pc-windows-msvc.tar.gz` and
+`SHA256SUMS` from the same [official release](https://github.com/prooflinedev/cli/releases)
+in one folder. Do not combine this mode with `-Version`.
 
 ```powershell
 .\install.ps1 -ReleaseDirectory 'C:\Downloads\Proofline Release'
 ```
 
-Replace the example path with your own folder and do not combine `-ReleaseDirectory` with `-Version`. Only use release files from a source you trust. You can also verify the checksum with `Get-FileHash -Algorithm SHA256` and extract the official archive manually with `tar -xzf`. The Unix installer and the CLI's self-update command do not install Windows binaries.
+The installer fetches only over HTTPS, checks the archive against the
+release's checksum before extraction, and expects one root-level
+`proofline.exe`. A checksum detects a mismatch against the expected hash;
+it does not authenticate the publisher independently of the release source.
+Do not use an archive and checksum from an untrusted source.
+
+If Windows blocks the downloaded script, first verify that it came from
+the GitHub repository you intended to use and review it. On a machine whose
+policy allows the script, use `Unblock-File -LiteralPath .\install.ps1`
+on that file only. Do not change organization-wide execution settings.
+If an update cannot replace the executable, close running Proofline
+processes and check the install folder permissions before retrying. For
+download failures, check network access to GitHub, or use offline mode.
+An identical verified executable is left in place. Rerun the installer to
+update; `proofline update` and the Unix installer do not install Windows
+binaries. Run `proofline login` separately to sign in using Windows
+Credential Manager.
 
 On Linux, coding agents that omit `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`
 can still use the stored sign-in when the standard `/run/user/<uid>/bus` socket

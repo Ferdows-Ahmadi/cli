@@ -1,0 +1,64 @@
+name: Windows installer
+
+on:
+  push:
+    branches: [windows-cli-installer]
+  pull_request:
+    paths:
+      - 'install.ps1'
+      - 'scripts/test_install_windows.py'
+      - '.github/workflows/windows-installer.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Native fixtures (mocked transport and offline installation)
+        env:
+          PROOFLINE_TEST_USER_PATH: '1'
+        run: |
+          $PSVersionTable
+          $env:PROOFLINE_POWERSHELL = (Get-Process -Id $PID).Path
+          python scripts/test_install_windows.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Installer fixtures failed.' }
+      - name: Real official release (latest and pinned)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP ('Proofline releases ' + [guid]::NewGuid())
+          try {
+            $latest = Join-Path $root 'latest'
+            $pinned = Join-Path $root 'pinned'
+            $lines = .\install.ps1 -InstallDir $latest
+            $lines | Write-Output
+            $reported = [regex]::Match(($lines -join "`n"), 'Installed Proofline v(\d+\.\d+\.\d+) at ')
+            if (-not $reported.Success) { throw 'Could not read the resolved release tag.' }
+            $expected = 'proofline ' + $reported.Groups[1].Value
+            $actual = & (Join-Path $latest 'proofline.exe') --version
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
+              throw "Expected $expected, got $actual."
+            }
+            Write-Output "Latest executable: $actual"
+            .\install.ps1 -Version 0.11.12 -InstallDir $pinned
+            $actual = & (Join-Path $pinned 'proofline.exe') --version
+            if ($LASTEXITCODE -ne 0 -or $actual -cne 'proofline 0.11.12') {
+              throw "Pinned executable version mismatch: $actual."
+            }
+            Write-Output "Pinned executable: $actual"
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
