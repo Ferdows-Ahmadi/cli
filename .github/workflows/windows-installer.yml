@@ -1,0 +1,172 @@
+name: Windows installer
+
+on:
+  pull_request:
+    paths:
+      - 'install.ps1'
+      - 'scripts/test_install_windows.py'
+      - '.github/workflows/windows-installer.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Native fixtures (mocked transport and offline installation)
+        env:
+          PROOFLINE_TEST_USER_PATH: '1'
+        run: |
+          $PSVersionTable
+          $env:PROOFLINE_POWERSHELL = (Get-Process -Id $PID).Path
+          python scripts/test_install_windows.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Installer fixtures failed.' }
+      - name: Real official release (latest and pinned)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP ('Proofline releases ' + [guid]::NewGuid())
+          try {
+            $latest = Join-Path $root 'latest'
+            $pinned = Join-Path $root 'pinned'
+            $lines = .\install.ps1 -InstallDir $latest
+            $lines | Write-Output
+            $reported = [regex]::Match(($lines -join "`n"), 'Installed Proofline v(\d+\.\d+\.\d+) at ')
+            if (-not $reported.Success) { throw 'Could not read the resolved release tag.' }
+            $expected = 'proofline ' + $reported.Groups[1].Value
+            $actual = & (Join-Path $latest 'proofline.exe') --version
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
+              throw "Expected $expected, got $actual."
+            }
+            Write-Output "Latest executable: $actual"
+            .\install.ps1 -Version 0.11.12 -InstallDir $pinned
+            $actual = & (Join-Path $pinned 'proofline.exe') --version
+            if ($LASTEXITCODE -ne 0 -or $actual -cne 'proofline 0.11.12') {
+              throw "Pinned executable version mismatch: $actual."
+            }
+            Write-Output "Pinned executable: $actual"
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
+      - name: Default install and persistent PATH as a standard Windows user
+        shell: powershell
+        env:
+          STANDARD_USER_SHELL: ${{ matrix.shell }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $user = 'pltest' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+          $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'Aa!9') -AsPlainText -Force
+          $root = Join-Path $env:PUBLIC ('Proofline QA ' + $user)
+          $shell = (Get-Command "$env:STANDARD_USER_SHELL.exe" -CommandType Application).Source
+          $originalMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+          try {
+            New-Item -ItemType Directory -Path $root | Out-Null
+            New-LocalUser -Name $user -Password $password -Description 'Disposable installer verification' | Out-Null
+            $users = Get-LocalGroup -SID 'S-1-5-32-545'
+            if (-not (Get-LocalGroupMember -Group $users | Where-Object SID -eq (Get-LocalUser -Name $user).SID)) {
+              Add-LocalGroupMember -Group $users -Member $user
+            }
+            $credential = New-Object System.Management.Automation.PSCredential (".\$user", $password)
+            Copy-Item -LiteralPath .\install.ps1 -Destination $root
+            $asset = 'proofline-x86_64-pc-windows-msvc.tar.gz'
+            foreach ($name in @($asset, 'SHA256SUMS')) {
+              curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output (Join-Path $root $name) "https://github.com/prooflinedev/cli/releases/download/v0.11.13/$name"
+              if ($LASTEXITCODE -ne 0) { throw "Could not download official fixture $name." }
+            }
+            @'
+          param([switch] $Reload)
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          if ($identity.Name -notlike '*\pltest*' -or
+              $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Expected a disposable standard Windows user.'
+          }
+          # Start-Process -Credential can inherit the runner's environment under pwsh.
+          # Resolve writable locations from the loaded standard user's actual profile.
+          $sid = $identity.User.Value
+          $key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
+          $homePath = (Get-ItemProperty -LiteralPath $key -Name ProfileImagePath).ProfileImagePath
+          $actualUser = $identity.Name.Split('\')[-1]
+          if ((Split-Path -Leaf $homePath) -ine $actualUser) { throw 'Wrong standard-user profile.' }
+          $profilePath = Join-Path ([Environment]::ExpandEnvironmentVariables($homePath)) 'AppData\Local'
+          $env:LOCALAPPDATA = $profilePath
+          $env:TEMP = Join-Path $profilePath 'Temp'
+          $env:TMP = $env:TEMP
+          New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
+          $expected = Join-Path $env:LOCALAPPDATA 'Proofline\bin'
+          $seed = 'C:\Proofline QA Existing;C:\Proofline QA Other'
+          $wanted = "$seed;$expected"
+          if ($Reload) {
+            $persistent = [Environment]::GetEnvironmentVariable('Path', 'User')
+            if ($persistent -cne $wanted) { throw "New process read unexpected persisted PATH: $persistent" }
+            # Model the refreshed Windows environment explicitly; this is not an Explorer test.
+            $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + $persistent
+          } else {
+            [Environment]::SetEnvironmentVariable('Path', $seed, 'User')
+            $oldPath = $env:Path
+            & (Join-Path $PSScriptRoot 'install.ps1') -ReleaseDirectory $PSScriptRoot
+            if (-not (Test-Path -LiteralPath (Join-Path $expected 'proofline.exe'))) { throw 'Default executable missing.' }
+            if ($env:Path -cne $oldPath -or [Environment]::GetEnvironmentVariable('Path', 'User') -cne $seed) {
+              throw 'The default install changed PATH without permission.'
+            }
+            1..2 | ForEach-Object {
+              & (Join-Path $PSScriptRoot 'install.ps1') -ReleaseDirectory $PSScriptRoot -AddToPath
+              if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $wanted -or
+                  (Get-ItemProperty -LiteralPath "Registry::HKEY_USERS\$sid\Environment" -Name Path).Path -cne $wanted) {
+                throw 'The existing user PATH changed or the new entry was duplicated.'
+              }
+              if (@($env:Path -split ';' | Where-Object { $_ -ieq $expected }).Count -ne 1) {
+                throw 'The process PATH entry was missing or duplicated.'
+              }
+            }
+          }
+          if ((Get-Command proofline -CommandType Application).Source -ine (Join-Path $expected 'proofline.exe')) {
+            throw 'The unqualified command did not resolve to the default installation.'
+          }
+          $version = proofline --version
+          if ($LASTEXITCODE -ne 0 -or $version -cne 'proofline 0.11.13') { throw "Unexpected version: $version" }
+          Write-Output "Standard user; PowerShell $($PSVersionTable.PSVersion); Reload=$Reload; unqualified command: $version"
+          '@ | Set-Content -LiteralPath (Join-Path $root 'verify.ps1') -Encoding utf8
+            foreach ($reload in @('', '-Reload')) {
+              $stdout = Join-Path $root 'stdout.log'
+              $stderr = Join-Path $root 'stderr.log'
+              $p = Start-Process -FilePath $shell -Credential $credential -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $root -ArgumentList ('-NoProfile -NonInteractive -File "{0}" {1}' -f (Join-Path $root 'verify.ps1'), $reload) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -Wait
+              Get-Content -LiteralPath $stdout
+              Get-Content -LiteralPath $stderr
+              if ($p.ExitCode -ne 0) { throw "Standard-user installer check failed: $($p.ExitCode)." }
+            }
+            if ([Environment]::GetEnvironmentVariable('Path', 'Machine') -cne $originalMachinePath) {
+              throw 'Machine PATH changed.'
+            }
+          } finally {
+            Get-LocalUser -Name $user -ErrorAction SilentlyContinue | Remove-LocalUser
+            foreach ($name in @('install.ps1', 'verify.ps1', 'stdout.log', 'stderr.log', 'SHA256SUMS', 'proofline-x86_64-pc-windows-msvc.tar.gz')) {
+              Remove-Item -LiteralPath (Join-Path $root $name) -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $root) { [IO.Directory]::Delete($root, $false) }
+          }
+
+  python-scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Python script discovery on Linux
+        run: |
+          pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+          python -m unittest discover -s scripts -p 'test_*.py' -v
