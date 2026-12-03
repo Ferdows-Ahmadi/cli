@@ -91,11 +91,18 @@ jobs:
               $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
             throw 'Expected a disposable standard Windows user.'
           }
-          $expected = Join-Path $env:LOCALAPPDATA 'Proofline\bin'
+          # Start-Process -Credential can inherit the runner's environment under pwsh.
+          # Resolve writable locations from the loaded standard user's actual profile.
           $profilePath = [Environment]::GetFolderPath('LocalApplicationData')
-          if ($profilePath -ine $env:LOCALAPPDATA -or $profilePath -notlike "*\$env:USERNAME\*") {
-            throw "Wrong LocalAppData: $profilePath"
+          $actualUser = $identity.Name.Split('\')[-1]
+          if ($profilePath -notlike "*\$actualUser\*") {
+            throw "Wrong LocalAppData for $actualUser : $profilePath"
           }
+          $env:LOCALAPPDATA = $profilePath
+          $env:TEMP = Join-Path $profilePath 'Temp'
+          $env:TMP = $env:TEMP
+          New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
+          $expected = Join-Path $env:LOCALAPPDATA 'Proofline\bin'
           $seed = 'C:\Proofline QA Existing;C:\Proofline QA Other'
           $wanted = "$seed;$expected"
           if ($Reload) {
@@ -131,7 +138,7 @@ jobs:
             foreach ($reload in @('', '-Reload')) {
               $stdout = Join-Path $root 'stdout.log'
               $stderr = Join-Path $root 'stderr.log'
-              $p = Start-Process -FilePath $shell -Credential $credential -LoadUserProfile -WorkingDirectory $root -ArgumentList ('-NoProfile -NonInteractive -File "{0}" {1}' -f (Join-Path $root 'verify.ps1'), $reload) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -Wait
+              $p = Start-Process -FilePath $shell -Credential $credential -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $root -ArgumentList ('-NoProfile -NonInteractive -File "{0}" {1}' -f (Join-Path $root 'verify.ps1'), $reload) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -Wait
               Get-Content -LiteralPath $stdout
               Get-Content -LiteralPath $stderr
               if ($p.ExitCode -ne 0) { throw "Standard-user installer check failed: $($p.ExitCode)." }
@@ -141,7 +148,10 @@ jobs:
             }
           } finally {
             Get-LocalUser -Name $user -ErrorAction SilentlyContinue | Remove-LocalUser
-            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+            foreach ($name in @('install.ps1', 'verify.ps1', 'stdout.log', 'stderr.log', 'SHA256SUMS', 'proofline-x86_64-pc-windows-msvc.tar.gz')) {
+              Remove-Item -LiteralPath (Join-Path $root $name) -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $root) { [IO.Directory]::Delete($root, $false) }
           }
 
   python-scripts:
