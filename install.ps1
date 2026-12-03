@@ -40,10 +40,11 @@ function Save-ProoflineReleaseFile([string] $Curl, [string] $Url, [string] $File
     }
 }
 
-function Get-ProoflinePathValue([string] $Current, [string] $Directory) {
+function Get-ProoflinePathValue([string] $Current, [string] $Directory, [switch] $ExpandEntries) {
     foreach ($entry in ($Current -split ';')) {
-        $expanded = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
-        if ($expanded.TrimEnd([char[]] @('\', '/')) -ieq $Directory.TrimEnd([char[]] @('\', '/'))) {
+        $entryPath = $entry.Trim().Trim('"')
+        if ($ExpandEntries) { $entryPath = [Environment]::ExpandEnvironmentVariables($entryPath) }
+        if ($entryPath.TrimEnd([char[]] @('\', '/')) -ieq $Directory.TrimEnd([char[]] @('\', '/'))) {
             return $Current
         }
     }
@@ -65,12 +66,30 @@ function Add-ProoflineUserPath([string] $Directory) {
                 throw 'The existing user PATH is not a string registry value.'
             }
         }
-        $next = Get-ProoflinePathValue $raw $Directory
-        if ($next -cne $raw) { $key.SetValue('Path', $next, $kind) }
+        $next = Get-ProoflinePathValue $raw $Directory -ExpandEntries:($kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        if ($next -cne $raw) {
+            # A second read detects some concurrent changes by unrelated editors.
+            # The registry read and write are not an atomic compare-and-exchange.
+            $current = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($current -cne $raw -or ($null -ne $current -and $key.GetValueKind('Path') -ne $kind)) {
+                throw 'The user PATH changed concurrently. Retry once other PATH editors are closed.'
+            }
+            $key.SetValue('Path', $next, $kind)
+        }
     } finally {
         $key.Dispose()
     }
     $env:Path = Get-ProoflinePathValue $env:Path $Directory
+}
+
+function Remove-ProoflineStagingItem([string] $Path, [switch] $Recurse) {
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            Remove-Item -LiteralPath $Path -Recurse:$Recurse -Force -ErrorAction Stop
+        }
+    } catch {
+        Write-Warning "Could not clean up installer staging at ${Path}: $_" -WarningAction Continue
+    }
 }
 
 function Install-Proofline {
@@ -78,7 +97,7 @@ function Install-Proofline {
     param(
         [string] $Version,
         [ValidateNotNullOrEmpty()]
-        [string] $InstallDir = [System.IO.Path]::Combine($env:LOCALAPPDATA, 'Proofline', 'bin'),
+        [string] $InstallDir,
         [ValidateNotNullOrEmpty()]
         [string] $ReleaseDirectory,
         [switch] $AddToPath
@@ -118,6 +137,12 @@ function Install-Proofline {
     if (-not $ReleaseDirectory) {
         $curl = Get-ProoflineTool $(if ($windows) { 'curl.exe' } else { 'curl' })
     }
+    if (-not $PSBoundParameters.ContainsKey('InstallDir')) {
+        if ($env:LOCALAPPDATA -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)') {
+            throw 'LOCALAPPDATA must be an absolute Windows directory, or specify -InstallDir.'
+        }
+        $InstallDir = Join-Path $env:LOCALAPPDATA 'Proofline\bin'
+    }
     $provider = $null
     $drive = $null
     $destinationDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
@@ -152,7 +177,10 @@ function Install-Proofline {
                 $metadata = Join-Path $work 'release.json'
                 Save-ProoflineReleaseFile $curl 'https://api.github.com/repos/prooflinedev/cli/releases/latest' $metadata
                 try {
-                    $releaseInfo = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json
+                    $json = Get-Content -LiteralPath $metadata -Raw
+                    # ConvertFrom-Json can unwrap a one-element top-level array.
+                    if ($json -notmatch '^\s*\{') { throw 'Expected a JSON object.' }
+                    $releaseInfo = $json | ConvertFrom-Json
                     if ($releaseInfo -isnot [pscustomobject]) { throw 'Expected a JSON object.' }
                     $Version = $releaseInfo.PSObject.Properties['tag_name'].Value
                     if ($Version -isnot [string] -or $Version -cnotmatch "^v${versionNumber}\z") {
@@ -256,10 +284,10 @@ function Install-Proofline {
     } finally {
         foreach ($path in @($staged, $backup)) {
             if ($path -and -not ($keepBackup -and $path -eq $backup)) {
-                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                Remove-ProoflineStagingItem $path
             }
         }
-        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-ProoflineStagingItem $work -Recurse
         if ($mutex) {
             if ($ownsMutex) { $mutex.ReleaseMutex() }
             $mutex.Dispose()
